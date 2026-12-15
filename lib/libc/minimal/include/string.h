@@ -33,6 +33,7 @@ extern char *strcat(char *ZRESTRICT dest,
 extern char  *strncat(char *ZRESTRICT dest, const char *ZRESTRICT src,
 		      size_t n);
 extern char *strstr(const char *s, const char *find);
+extern char *strsignal(int signum);
 
 extern size_t strspn(const char *s, const char *accept);
 extern size_t strcspn(const char *s, const char *reject);
