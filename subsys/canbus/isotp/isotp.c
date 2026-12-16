@@ -376,13 +376,26 @@ static void receive_work_handler(struct k_work *item)
 	receive_state_machine(rctx);
 }
 
+/*
+ * On classical CAN, DLC values 9 to 15 also mean 8 data bytes. can_dlc_to_bytes()
+ * maps them to the CAN FD lengths, so limit the length of non-FD frames here.
+ */
+static inline uint8_t frame_data_len(const struct can_frame *frame)
+{
+	if ((frame->flags & CAN_FRAME_FDF) == 0U) {
+		return can_dlc_to_bytes(MIN(frame->dlc, CAN_MAX_DLC));
+	}
+
+	return can_dlc_to_bytes(frame->dlc);
+}
+
 static void process_ff_sf(struct isotp_recv_ctx *rctx, struct can_frame *frame)
 {
 	int index = 0;
 	uint8_t sf_len;
 	uint8_t payload_len;
 	uint32_t rx_sa;		/* ISO-TP fixed source address (if used) */
-	uint8_t can_dl = can_dlc_to_bytes(frame->dlc);
+	uint8_t can_dl = frame_data_len(frame);
 
 	if ((rctx->rx_addr.flags & ISOTP_MSG_EXT_ADDR) != 0) {
 		if (frame->data[index++] != rctx->rx_addr.ext_addr) {
@@ -487,7 +500,7 @@ static void process_cf(struct isotp_recv_ctx *rctx, struct can_frame *frame)
 	uint32_t *ud_rem_len = (uint32_t *)net_buf_user_data(rctx->buf);
 	uint8_t index = 0U;
 	uint32_t data_len;
-	uint8_t can_dl = can_dlc_to_bytes(frame->dlc);
+	uint8_t can_dl = frame_data_len(frame);
 
 	if ((rctx->rx_addr.flags & ISOTP_MSG_EXT_ADDR) != 0) {
 		/* A frame without payload cannot carry the address extension */
