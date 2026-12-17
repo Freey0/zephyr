@@ -909,4 +909,407 @@ ZTEST(udp_fn_tests, test_udp_opt_apc_passthrough)
 }
 #endif /* CONFIG_NET_UDP_OPTIONS */
 
-ZTEST_SUITE(udp_fn_tests, NULL, NULL, NULL, NULL, NULL);
+#define MCAST_TEST_PORT 5353
+#define MCAST_OTHER_PORT 9999
+#define MCAST_MAX_LISTENERS 3
+#define MCAST_OTHER_ID MCAST_MAX_LISTENERS
+
+static struct {
+	struct k_sem received;
+	struct net_conn_handle *handle[MCAST_MAX_LISTENERS + 1];
+	struct net_pkt *pkt[MCAST_MAX_LISTENERS + 1];
+	int hits[MCAST_MAX_LISTENERS + 1];
+	enum net_verdict verdict;
+	int unregister_from;
+	int unregister_id;
+	bool reuse_slot;
+	int callback_errors;
+} mcast;
+
+static enum net_verdict mcast_recv(struct net_conn *conn,
+				   struct net_pkt *pkt,
+				   union net_ip_header *ip_hdr,
+				   union net_proto_header *proto_hdr,
+				   void *user_data)
+{
+	int id = POINTER_TO_INT(user_data);
+	enum net_verdict verdict = mcast.verdict;
+
+	mcast.hits[id]++;
+
+	if (id == mcast.unregister_from) {
+		mcast.unregister_from = -1;
+
+		/* As a concurrent close() would */
+		if (net_udp_unregister(mcast.handle[mcast.unregister_id]) < 0) {
+			mcast.callback_errors++;
+		}
+		mcast.handle[mcast.unregister_id] = NULL;
+
+		if (mcast.reuse_slot &&
+		    net_udp_register(NET_AF_INET, NULL, NULL, 0, MCAST_OTHER_PORT, NULL,
+				     mcast_recv, INT_TO_POINTER(MCAST_OTHER_ID),
+				     &mcast.handle[MCAST_OTHER_ID]) < 0) {
+			mcast.callback_errors++;
+		}
+	}
+
+	if (verdict == NET_OK) {
+		if (mcast.pkt[id] != NULL) {
+			mcast.callback_errors++;
+			net_pkt_unref(pkt);
+		} else {
+			mcast.pkt[id] = pkt;
+		}
+	}
+
+	k_sem_give(&mcast.received);
+
+	return verdict;
+}
+
+static uint32_t mcast_rx_free(void)
+{
+	struct k_mem_slab *rx, *tx;
+	struct net_buf_pool *rx_data, *tx_data;
+
+	net_pkt_get_info(&rx, &tx, &rx_data, &tx_data);
+
+	return k_mem_slab_num_free_get(rx);
+}
+
+static struct net_if *mcast_iface(void)
+{
+	return net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+}
+
+static void mcast_join(net_sa_family_t family)
+{
+	struct net_if *iface = mcast_iface();
+	struct net_if_mcast_addr *maddr;
+
+	memset(&mcast, 0, sizeof(mcast));
+	k_sem_init(&mcast.received, 0, UINT_MAX);
+	mcast.unregister_from = -1;
+	mcast.verdict = NET_OK;
+
+	if (family == NET_AF_INET) {
+		struct net_in_addr group = { { { 224, 0, 0, 251 } } };
+
+		maddr = net_if_ipv4_maddr_add(iface, &group);
+		zassert_not_null(maddr, "cannot add IPv4 multicast address");
+		net_if_ipv4_maddr_join(iface, maddr);
+	} else {
+		struct net_in6_addr group = { { { 0xff, 0x02, 0, 0, 0, 0, 0, 0,
+						  0, 0, 0, 0, 0, 0, 0, 0xfb } } };
+
+		maddr = net_if_ipv6_maddr_add(iface, &group);
+		zassert_not_null(maddr, "cannot add IPv6 multicast address");
+		net_if_ipv6_maddr_join(iface, maddr);
+	}
+}
+
+static void mcast_leave(void)
+{
+	struct net_if *iface = mcast_iface();
+	struct net_in_addr group4 = { { { 224, 0, 0, 251 } } };
+	struct net_in6_addr group6 = { { { 0xff, 0x02, 0, 0, 0, 0, 0, 0,
+					   0, 0, 0, 0, 0, 0, 0, 0xfb } } };
+
+	ARRAY_FOR_EACH(mcast.handle, i) {
+		if (mcast.handle[i] != NULL) {
+			(void)net_udp_unregister(mcast.handle[i]);
+			mcast.handle[i] = NULL;
+		}
+	}
+
+	ARRAY_FOR_EACH(mcast.pkt, i) {
+		if (mcast.pkt[i] != NULL) {
+			net_pkt_unref(mcast.pkt[i]);
+			mcast.pkt[i] = NULL;
+		}
+	}
+
+	(void)net_if_ipv4_maddr_rm(iface, &group4);
+	(void)net_if_ipv6_maddr_rm(iface, &group6);
+}
+
+static void udp_fn_tests_after(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	mcast_leave();
+}
+
+/* Any address, the group address, and the sender's address */
+static void mcast_register(net_sa_family_t family, int count)
+{
+	struct net_sockaddr_storage local = { 0 };
+	struct net_sockaddr_storage remote = { 0 };
+	int ret;
+
+	if (family == NET_AF_INET) {
+		struct net_sockaddr_in *l = (struct net_sockaddr_in *)&local;
+		struct net_sockaddr_in *r = (struct net_sockaddr_in *)&remote;
+
+		l->sin_family = NET_AF_INET;
+		l->sin_addr = (struct net_in_addr){ { { 224, 0, 0, 251 } } };
+		r->sin_family = NET_AF_INET;
+		r->sin_addr = (struct net_in_addr){ { { 192, 0, 2, 9 } } };
+	} else {
+		struct net_sockaddr_in6 *l = (struct net_sockaddr_in6 *)&local;
+		struct net_sockaddr_in6 *r = (struct net_sockaddr_in6 *)&remote;
+
+		l->sin6_family = NET_AF_INET6;
+		l->sin6_addr = (struct net_in6_addr){ { { 0xff, 0x02, 0, 0, 0, 0, 0, 0,
+							 0, 0, 0, 0, 0, 0, 0, 0xfb } } };
+		r->sin6_family = NET_AF_INET6;
+		r->sin6_addr = (struct net_in6_addr){ { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+							 0, 0, 0, 0, 0, 0, 0, 0x9 } } };
+	}
+
+	for (int i = 0; i < count; i++) {
+		ret = net_udp_register(family,
+				       i == 2 ? (struct net_sockaddr *)&remote : NULL,
+				       i == 1 ? (struct net_sockaddr *)&local : NULL,
+				       0, MCAST_TEST_PORT, NULL, mcast_recv, INT_TO_POINTER(i),
+				       &mcast.handle[i]);
+		zassert_ok(ret, "cannot register listener %d (%d)", i, ret);
+	}
+}
+
+static void mcast_delivery_order(int count, int *order)
+{
+	for (int i = 0; i < count; i++) {
+		order[i] = i;
+	}
+
+	for (int i = 0; i < count; i++) {
+		for (int j = i + 1; j < count; j++) {
+			if ((uintptr_t)mcast.handle[order[j]] < (uintptr_t)mcast.handle[order[i]]) {
+				int tmp = order[i];
+
+				order[i] = order[j];
+				order[j] = tmp;
+			}
+		}
+	}
+}
+
+static struct net_pkt *mcast_rx_pkt_create(net_sa_family_t family)
+{
+	struct net_pkt *pkt;
+	int ret;
+
+	pkt = net_pkt_rx_alloc_with_buffer(mcast_iface(), sizeof(payload), family,
+					   NET_IPPROTO_UDP, K_SECONDS(1));
+	zassert_not_null(pkt, "Out of mem");
+
+	if (family == NET_AF_INET) {
+		struct net_in_addr src = { { { 192, 0, 2, 9 } } };
+		struct net_in_addr dst = { { { 224, 0, 0, 251 } } };
+
+		ret = net_ipv4_create(pkt, &src, &dst);
+	} else {
+		struct net_in6_addr src = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+						0, 0, 0, 0, 0, 0, 0, 0x9 } } };
+		struct net_in6_addr dst = { { { 0xff, 0x02, 0, 0, 0, 0, 0, 0,
+						0, 0, 0, 0, 0, 0, 0, 0xfb } } };
+
+		ret = net_ipv6_create(pkt, &src, &dst);
+	}
+	zassert_ok(ret, "cannot create IP header");
+	zassert_ok(net_udp_create(pkt, net_htons(4321), net_htons(MCAST_TEST_PORT)),
+		   "cannot create UDP header");
+	zassert_ok(net_pkt_write(pkt, payload, sizeof(payload)), "cannot write payload");
+
+	net_pkt_cursor_init(pkt);
+
+	if (family == NET_AF_INET) {
+		net_ipv4_finalize(pkt, NET_IPPROTO_UDP);
+	} else {
+		net_ipv6_finalize(pkt, NET_IPPROTO_UDP);
+	}
+
+	return pkt;
+}
+
+static struct net_pkt *mcast_deliver(net_sa_family_t family, int expected)
+{
+	struct net_pkt *pkt = mcast_rx_pkt_create(family);
+
+	net_pkt_ref(pkt);
+	zassert_ok(net_recv_data(mcast_iface(), pkt), "recv failed");
+
+	for (int i = 0; i < expected; i++) {
+		zassert_ok(k_sem_take(&mcast.received, TIMEOUT), "only %d of %d listeners called",
+			   i, expected);
+	}
+
+	k_msleep(50);
+
+	return pkt;
+}
+
+static void mcast_check_packets(struct net_pkt *pkt, int count)
+{
+	int originals = 0;
+
+	for (int i = 0; i < count; i++) {
+		if (mcast.pkt[i] == NULL) {
+			continue;
+		}
+
+		if (mcast.pkt[i] == pkt) {
+			originals++;
+		}
+
+		for (int j = i + 1; j < count; j++) {
+			zassert_not_equal(mcast.pkt[i], mcast.pkt[j],
+					  "listeners %d and %d got the same packet", i, j);
+		}
+	}
+
+	zassert_equal(originals, 1, "%d listeners got the original packet", originals);
+}
+
+static void mcast_single_listener_rx_pool_exhausted(net_sa_family_t family)
+{
+	struct net_pkt *held[CONFIG_NET_PKT_RX_COUNT];
+	struct net_pkt *pkt;
+	int held_count = 0;
+	int ret;
+
+	mcast_join(family);
+	mcast_register(family, 1);
+
+	pkt = mcast_rx_pkt_create(family);
+	net_pkt_ref(pkt);
+
+	while (held_count < ARRAY_SIZE(held)) {
+		held[held_count] = net_pkt_rx_alloc(K_NO_WAIT);
+		if (held[held_count] == NULL) {
+			break;
+		}
+		held_count++;
+	}
+
+	zassert_ok(net_recv_data(mcast_iface(), pkt), "recv failed");
+	ret = k_sem_take(&mcast.received, K_MSEC(CONFIG_NET_CONN_PACKET_CLONE_TIMEOUT + 200));
+
+	while (held_count > 0) {
+		net_pkt_unref(held[--held_count]);
+	}
+
+	zassert_ok(ret, "multicast packet not delivered with the RX pool exhausted");
+	zassert_equal_ptr(mcast.pkt[0], pkt, "listener did not get the original packet");
+
+	net_pkt_unref(pkt);
+	mcast_leave();
+}
+
+ZTEST(udp_fn_tests, test_udp_mcast_single_listener_rx_pool_exhausted_ipv4)
+{
+	mcast_single_listener_rx_pool_exhausted(NET_AF_INET);
+}
+
+ZTEST(udp_fn_tests, test_udp_mcast_single_listener_rx_pool_exhausted_ipv6)
+{
+	mcast_single_listener_rx_pool_exhausted(NET_AF_INET6);
+}
+
+ZTEST(udp_fn_tests, test_udp_mcast_listeners)
+{
+	net_sa_family_t families[] = { NET_AF_INET, NET_AF_INET6 };
+	enum net_verdict verdicts[] = { NET_OK, NET_DROP };
+
+	ARRAY_FOR_EACH(families, f) {
+		ARRAY_FOR_EACH(verdicts, v) {
+			for (int count = 1; count <= MCAST_MAX_LISTENERS; count++) {
+				uint32_t rx_free = mcast_rx_free();
+				struct net_pkt *pkt;
+
+				mcast_join(families[f]);
+				mcast_register(families[f], count);
+				mcast.verdict = verdicts[v];
+
+				pkt = mcast_deliver(families[f], count);
+
+				for (int i = 0; i < count; i++) {
+					zassert_equal(mcast.hits[i], 1,
+						      "family %d, %d listeners: listener %d hits %d",
+						      families[f], count, i, mcast.hits[i]);
+				}
+
+				if (verdicts[v] == NET_OK) {
+					mcast_check_packets(pkt, count);
+				}
+
+				net_pkt_unref(pkt);
+				mcast_leave();
+
+				zassert_equal(mcast_rx_free(), rx_free,
+					      "family %d, %d listeners, verdict %d: free RX packets %u -> %u",
+					      families[f], count, verdicts[v], rx_free,
+					      mcast_rx_free());
+			}
+		}
+	}
+}
+
+static void mcast_unregister_during_delivery(int count, bool reuse_slot)
+{
+	int order[MCAST_MAX_LISTENERS];
+	struct net_conn_handle *victim;
+	uint32_t rx_free = mcast_rx_free();
+	struct net_pkt *pkt;
+
+	mcast_join(NET_AF_INET);
+	mcast_register(NET_AF_INET, count);
+	mcast_delivery_order(count, order);
+
+	mcast.unregister_from = order[0];
+	mcast.unregister_id = order[1];
+	mcast.reuse_slot = reuse_slot;
+	victim = mcast.handle[order[1]];
+
+	pkt = mcast_deliver(NET_AF_INET, count - 1);
+
+	zassert_equal(mcast.callback_errors, 0, "error in a callback");
+	zassert_equal(mcast.hits[order[1]], 0, "unregistered listener got the packet");
+	for (int i = 0; i < count; i++) {
+		if (i != order[1]) {
+			zassert_equal(mcast.hits[i], 1, "listener %d hits %d", i, mcast.hits[i]);
+		}
+	}
+
+	if (reuse_slot) {
+		zassert_equal_ptr(mcast.handle[MCAST_OTHER_ID], victim,
+				  "the new listener did not take the freed slot");
+	}
+	zassert_equal(mcast.hits[MCAST_OTHER_ID], 0, "listener on port %d got a packet to %d",
+		      MCAST_OTHER_PORT, MCAST_TEST_PORT);
+
+	net_pkt_unref(pkt);
+	mcast_leave();
+
+	zassert_equal(mcast_rx_free(), rx_free, "free RX packets %u -> %u", rx_free,
+		      mcast_rx_free());
+}
+
+ZTEST(udp_fn_tests, test_udp_mcast_unregister_next_listener)
+{
+	mcast_unregister_during_delivery(3, false);
+}
+
+ZTEST(udp_fn_tests, test_udp_mcast_unregister_last_listener)
+{
+	mcast_unregister_during_delivery(2, false);
+}
+
+ZTEST(udp_fn_tests, test_udp_mcast_unregistered_slot_reused)
+{
+	mcast_unregister_during_delivery(2, true);
+}
+
+ZTEST_SUITE(udp_fn_tests, NULL, NULL, NULL, udp_fn_tests_after, NULL);
